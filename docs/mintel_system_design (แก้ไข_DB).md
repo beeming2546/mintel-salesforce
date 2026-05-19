@@ -15,6 +15,7 @@
 7. [เหตุผลการออกแบบ (Design Rationale)](#7-เหตุผลการออกแบบ)
 8. [Indexes และ Performance](#8-indexes-และ-performance)
 9. [ความปลอดภัยและการตรวจสอบ](#9-ความปลอดภัยและการตรวจสอบ)
+10. [ปัญหาที่อาจพบและวิธีแก้ไข (Bonus)](#10-ปัญหาที่อาจพบและวิธีแก้ไข-potential-issues--solutions)
 
 ---
 
@@ -797,6 +798,310 @@ audit_logs (
 
 ---
 
+## 10. ปัญหาที่อาจพบและวิธีแก้ไข (Potential Issues & Solutions)
+
+ในการพัฒนาระบบขายตั๋วเครื่องบินจริง มีปัญหาหลายอย่างที่นอกเหนือจาก Happy Path ซึ่งต้องเตรียมรับมือไว้ตั้งแต่ขั้นตอนการออกแบบ ส่วนนี้รวบรวมปัญหาสำคัญที่ครอบคลุมทุกมิติ
+
+### 10.1 Race Condition: ผู้โดยสารหลายคนแย่งจองที่นั่งเดียวกัน
+
+**สถานการณ์:** ในเที่ยวบิน Bangkok → Tokyo เหลือที่นั่งสุดท้าย 1 ที่ ผู้โดยสาร 5 คนกดจองพร้อมกัน — ระบบต้องตัดสินว่าใครได้
+
+**ผลกระทบหากไม่แก้:**
+- จองซ้ำที่นั่งเดียวกัน → ผู้โดยสาร 2 คนได้ตั๋วที่นั่งเดียวกัน
+- เกิดการขายเกินจำนวนที่นั่งจริง (Overselling)
+- ลูกค้าได้รับประสบการณ์แย่ ฟ้องร้องได้
+
+**วิธีแก้:**
+
+ใช้ **Pessimistic Locking** ผ่าน `SELECT ... FOR UPDATE` ใน PostgreSQL:
+
+```sql
+BEGIN;
+SELECT * FROM flight_seats
+WHERE flight_seat_id = 12345 AND status = 'AVAILABLE'
+FOR UPDATE;  -- ล็อก row ไม่ให้ transaction อื่นแก้ไข
+
+UPDATE flight_seats
+SET status = 'HELD', held_until = NOW() + INTERVAL '15 minutes'
+WHERE flight_seat_id = 12345;
+COMMIT;
+```
+
+เสริมด้วย **Distributed Lock** ผ่าน Redis (`SET NX EX`) สำหรับ operation ข้าม service และ **Background Job** ที่ตรวจ HELD ที่หมดเวลา ปล่อยกลับเป็น AVAILABLE
+
+**ผลต่อระบบ:** ใช้ฟิลด์ `flight_seats.status` และ `held_until` ที่มีอยู่แล้ว ไม่ต้องเพิ่มตาราง
+
+---
+
+### 10.2 Double Charge: ตัดเงินซ้ำกรณี Network ไม่เสถียร
+
+**สถานการณ์:** ลูกค้ากด "ชำระเงิน" → ระบบส่งคำขอไป Payment Gateway → เน็ตหลุดก่อนได้รับ response → ลูกค้ากดซ้ำ → ตัดเงิน 2 ครั้ง
+
+**ผลกระทบหากไม่แก้:**
+- ลูกค้าโดนตัดเงิน 2 รอบ ต้องเสียเวลาแจ้งคืนเงิน
+- เสียความน่าเชื่อถือของแบรนด์
+- ทีมการเงิน reconcile ยาก
+
+**วิธีแก้:**
+
+ใช้ **Idempotency Key** ที่สร้างฝั่ง Client/Frontend ก่อนกดส่ง:
+
+```sql
+-- ฟิลด์ transaction_ref ในตาราง payments มี UNIQUE constraint
+INSERT INTO payments (booking_id, amount, transaction_ref, ...)
+VALUES (123, 5400, 'idempotency-uuid-from-client', ...);
+-- ถ้า key ซ้ำ → INSERT fail → return payment เดิม
+```
+
+เสริมด้วย:
+- **UI Lock** — ปุ่ม "ชำระเงิน" disable ทันทีหลังกด พร้อม spinner
+- **Webhook Verification** — ตรวจสอบ signature จาก Payment Gateway ป้องกัน fake callback
+- **Reconciliation Job** — รัน daily job เทียบยอดกับ Payment Gateway ตรวจหา transaction ที่ไม่ตรงกัน
+
+**ผลต่อระบบ:** ใช้ฟิลด์ `payments.transaction_ref` ที่มีอยู่แล้ว เพิ่ม `idempotency_keys` table หากต้องการ TTL หรือ generate key จาก server side
+
+---
+
+### 10.3 Overbooking และเที่ยวบินถูกยกเลิก
+
+**สถานการณ์:** เที่ยวบินถูกยกเลิกเพราะสภาพอากาศ มีผู้โดยสาร 200 คนต้องได้รับการดูแล — Mintel ต้อง rebook + refund ทั้งหมดอย่างรวดเร็ว
+
+**ผลกระทบหากไม่แก้:**
+- เคาน์เตอร์สนามบินวุ่นวาย ผู้โดยสารโกรธ
+- เสียเวลา manual rebook ทีละคน
+- บางคนอาจตกหล่น ไม่ได้ refund
+
+**วิธีแก้:**
+
+สร้าง **Flight Disruption Service** ที่จัดการอัตโนมัติ:
+
+```sql
+-- ตารางใหม่ที่ควรเพิ่ม
+flight_disruptions (
+  disruption_id BIGINT PK,
+  flight_id BIGINT FK,
+  type VARCHAR,        -- CANCELLED, DELAYED, RESCHEDULED
+  reason VARCHAR,      -- WEATHER, TECHNICAL, CREW
+  original_departure TIMESTAMP,
+  new_departure TIMESTAMP,
+  compensation_policy VARCHAR,  -- AUTO_REFUND, AUTO_REBOOK, VOUCHER
+  announced_at TIMESTAMP,
+  created_by BIGINT
+)
+
+rebooking_proposals (
+  proposal_id BIGINT PK,
+  original_booking_id BIGINT FK,
+  proposed_flight_id BIGINT FK,
+  status VARCHAR,      -- PROPOSED, ACCEPTED, REJECTED, EXPIRED
+  expires_at TIMESTAMP,
+  created_at TIMESTAMP
+)
+```
+
+**Flow การทำงาน:**
+1. Staff เปลี่ยนสถานะ flight → CANCELLED ผ่าน Admin Portal
+2. ระบบสร้าง disruption record + ดึงรายการ booking ทั้งหมดของเที่ยวบิน
+3. ระบบหาเที่ยวบินทดแทนที่ใกล้เคียงที่สุด (เส้นทางเดียวกัน วันใกล้กัน ที่นั่งว่าง)
+4. ส่ง notification ให้ลูกค้าทุกคนพร้อมข้อเสนอ rebooking
+5. ลูกค้าเลือก: รับเที่ยวใหม่ / ขอ refund / รับ voucher
+
+**ผลต่อระบบ:** ต้องเพิ่ม 2 ตารางใหม่ (`flight_disruptions`, `rebooking_proposals`) และเพิ่มสถานะ `DISRUPTED` ใน `bookings.status`
+
+---
+
+### 10.4 Promo Code Abuse: โค้ดโปรโมชั่นรั่ว/ใช้เกินจำนวน
+
+**สถานการณ์:** Mintel ปล่อยโค้ด `SONGKRAN2026` จำกัด 1,000 สิทธิ์ → โค้ดถูกแชร์บน Pantip/Twitter → คนพยายามใช้พร้อมกันหลายแสนครั้ง
+
+**ผลกระทบหากไม่แก้:**
+- มีคนใช้เกิน 1,000 ครั้ง บริษัทขาดทุน
+- 1 คนใช้หลายครั้ง (ถ้าตั้งให้ 1 คน 1 ครั้ง)
+- Database โหลดสูงจนล่ม
+
+**วิธีแก้:**
+
+**Atomic Counter ใน Database:**
+
+```sql
+-- ใช้ UPDATE ... RETURNING + WHERE check ครั้งเดียว ป้องกัน race
+UPDATE promotions
+SET used_count = used_count + 1
+WHERE code = 'SONGKRAN2026'
+  AND used_count < usage_limit
+  AND valid_until > NOW()
+RETURNING promotion_id;
+-- ถ้า return 0 row = เต็มแล้ว/หมดอายุ
+```
+
+**ตรวจการใช้ซ้ำของลูกค้าคนเดิม:**
+
+```sql
+-- ใช้ unique constraint บน promotion_usage(promotion_id, customer_id)
+-- ถ้า customer คนเดิมพยายามใช้โค้ดเดิม → INSERT จะ fail
+```
+
+เสริมด้วย:
+- **Rate Limiting** ที่ API Gateway — จำกัดการเรียก validate promo per IP per minute
+- **Redis Cache** — cache จำนวน `used_count` ลด query ถี่ๆ
+- **Bot Detection** — CAPTCHA หรือ behavior analysis ถ้าเรียกถี่ผิดปกติ
+
+**ผลต่อระบบ:** เพิ่ม UNIQUE constraint บน `promotion_usage(promotion_id, customer_id)` (สำหรับโปรประเภท 1 คน 1 ครั้ง)
+
+---
+
+### 10.5 Time Zone และ Multi-Currency
+
+**สถานการณ์:** เที่ยวบิน DMK 23:55 → NRT 08:30 (วันถัดไป) เวลาไทยและญี่ปุ่นต่างกัน 2 ชั่วโมง — ลูกค้าญี่ปุ่นจองด้วย JPY แต่ลูกค้าไทยจ่าย THB ในเที่ยวบินเดียวกัน
+
+**ผลกระทบหากไม่แก้:**
+- แสดงเวลาเดินทางผิด → ผู้โดยสารพลาดเครื่อง
+- Refund คำนวณยอดผิด เพราะอัตราแลกเปลี่ยนเปลี่ยน
+- รายงานยอดขายข้ามประเทศไม่ตรง
+
+**วิธีแก้:**
+
+**Time Zone Strategy:**
+
+```sql
+-- เก็บเวลาเป็น UTC เสมอใน DB
+flights.scheduled_departure TIMESTAMP WITH TIME ZONE  -- เก็บ UTC
+airports.timezone VARCHAR  -- เช่น 'Asia/Bangkok', 'Asia/Tokyo'
+
+-- ตอนแสดงผล แปลงเป็น timezone ของสนามบินต้นทาง/ปลายทาง
+SELECT scheduled_departure AT TIME ZONE 'Asia/Bangkok' FROM flights;
+```
+
+**Currency Strategy:**
+
+```sql
+-- ตารางใหม่
+exchange_rates (
+  rate_id BIGINT PK,
+  from_currency CHAR(3),
+  to_currency CHAR(3),
+  rate DECIMAL(15,6),
+  effective_at TIMESTAMP,
+  source VARCHAR  -- 'BOT', 'XE', 'GATEWAY'
+)
+```
+
+**Snapshot Pattern:** ตอนจองให้ snapshot อัตราแลกเปลี่ยน ณ ตอนนั้นไว้ใน `bookings`:
+
+```sql
+ALTER TABLE bookings ADD COLUMN base_currency CHAR(3);
+ALTER TABLE bookings ADD COLUMN base_amount DECIMAL(15,2);
+ALTER TABLE bookings ADD COLUMN exchange_rate DECIMAL(15,6);
+-- เก็บทั้งยอดที่ลูกค้าจ่าย + ยอดในสกุลฐาน + อัตราที่ใช้
+```
+
+ตอน refund ใช้อัตราเดิม ไม่ใช่อัตราปัจจุบัน → ลูกค้าได้คืนยอดเดิม
+
+**ผลต่อระบบ:** เพิ่มตาราง `exchange_rates` และเพิ่ม 3 ฟิลด์ใน `bookings`
+
+---
+
+### 10.6 Flash Sale: เทศกาลโปรโมชั่นโหลดสูงผิดปกติ
+
+**สถานการณ์:** เปิดขายโปรสงกรานต์เวลา 10:00 น. — มีคนเข้าระบบพร้อมกัน 100,000 คน ในนาทีแรก
+
+**ผลกระทบหากไม่แก้:**
+- ระบบล่ม (Database connection เต็ม)
+- ลูกค้าไม่สามารถจองได้ เสียโอกาสขาย
+- เสียภาพลักษณ์แบรนด์
+
+**วิธีแก้:**
+
+**สถาปัตยกรรมรับ traffic สูง:**
+
+| ชั้น | กลยุทธ์ |
+|---|---|
+| **CDN (CloudFlare/Cloudfront)** | Cache static content, หน้า landing page |
+| **API Gateway** | Rate limiting per user/IP, queue request |
+| **Auto-scaling** | เพิ่ม instance ของ Booking/Search service อัตโนมัติเมื่อ CPU > 70% |
+| **Read Replica** | Database read replica สำหรับ search query (ไม่ทำให้ master โหลดสูง) |
+| **Redis Cache** | cache flight search results, seat availability |
+| **Queue System** | Kafka/RabbitMQ จัดคิวคำขอจอง ประมวลผลตามลำดับ |
+| **Virtual Waiting Room** | หน้าจอ "รอคิว" สำหรับ flash sale ใหญ่ๆ ผู้ใช้รอตามคิวจริงๆ |
+
+**Database Optimization:**
+- Partition ตาราง `flights` และ `bookings` รายเดือน
+- Connection Pooling (PgBouncer) ลดจำนวน connection จริงไป Database
+- Read-Write Splitting
+
+**Graceful Degradation:** ถ้าโหลดสูงมาก ปิดบาง feature ที่ไม่จำเป็น (เช่น แนะนำเที่ยวบินอื่น, รีวิว) เพื่อให้ flow การจองหลักยังทำงานได้
+
+**ผลต่อระบบ:** ไม่ต้องเปลี่ยน Schema แต่ต้องลงทุน Infrastructure และ DevOps
+
+---
+
+### 10.7 PDPA Compliance: ลูกค้าขอลบข้อมูลตามกฎหมาย
+
+**สถานการณ์:** ลูกค้าใช้สิทธิ์ "Right to be Forgotten" ตาม พ.ร.บ. คุ้มครองข้อมูลส่วนบุคคล (PDPA) ขอให้ลบข้อมูลส่วนตัวทั้งหมด — แต่ Mintel มีหน้าที่เก็บข้อมูลธุรกรรมตามกฎหมายภาษี 5-10 ปี
+
+**ผลกระทบหากไม่แก้:**
+- โดนปรับตาม PDPA สูงสุด 5 ล้านบาท
+- ลบข้อมูลผิด → เสียหลักฐานทางบัญชี/ภาษี
+- กระทบ audit log ที่ผูกกับลูกค้า
+
+**วิธีแก้:**
+
+**Anonymization แทน Deletion:**
+
+```sql
+-- แทนที่จะ DELETE ลูกค้า ให้ทำ anonymize
+UPDATE customers SET
+  email = 'deleted-' || customer_id || '@anonymized.local',
+  phone = NULL,
+  first_name = 'DELETED',
+  last_name = 'USER',
+  passport_number = NULL,
+  date_of_birth = NULL,
+  deleted_at = NOW(),
+  anonymized_at = NOW()
+WHERE customer_id = 123;
+```
+
+**กลยุทธ์เพิ่มเติม:**
+
+```sql
+-- ตารางใหม่
+data_deletion_requests (
+  request_id BIGINT PK,
+  customer_id BIGINT FK,
+  requested_at TIMESTAMP,
+  reason TEXT,
+  status VARCHAR,         -- PENDING, APPROVED, COMPLETED, REJECTED
+  processed_at TIMESTAMP,
+  retention_until DATE,   -- วันที่ครบกำหนดเก็บข้อมูลตามกฎหมาย
+  notes TEXT
+)
+```
+
+**หลักการ:**
+1. ลบข้อมูล PII (Personally Identifiable Information) ที่ระบุตัวตนได้ → Email, Phone, Passport, ชื่อ
+2. **เก็บ** ข้อมูลธุรกรรมที่กฎหมายต้องการ → booking_id, ยอดเงิน, วันที่ (ใช้ customer_id ที่ anonymize แล้ว)
+3. Audit log เก็บไว้แต่ไม่ระบุชื่อจริง
+4. Encryption Key Rotation — สำหรับข้อมูลที่ encrypt ไว้ สามารถ "ทำลาย key" แทนการลบข้อมูล (Crypto-shredding)
+
+**ผลต่อระบบ:** เพิ่มฟิลด์ `anonymized_at` ใน `customers` และเพิ่มตาราง `data_deletion_requests`
+
+---
+
+### สรุปตารางใหม่/ฟิลด์ที่เพิ่มจากการรับมือปัญหา
+
+| ปัญหา | สิ่งที่ต้องเพิ่ม |
+|---|---|
+| 10.1 Race Condition | ใช้ของเดิม |
+| 10.2 Double Charge | ใช้ของเดิม (`transaction_ref`) |
+| 10.3 Flight Disruption | `flight_disruptions`, `rebooking_proposals` table + status `DISRUPTED` |
+| 10.4 Promo Abuse | UNIQUE constraint บน `promotion_usage(promotion_id, customer_id)` |
+| 10.5 Time Zone / Currency | `exchange_rates` table + 3 ฟิลด์ใน `bookings` |
+| 10.6 Flash Sale | Infrastructure (ไม่กระทบ Schema) |
+| 10.7 PDPA | `data_deletion_requests` table + `anonymized_at` ใน `customers` |
+
+---
+
 ## สรุป
 
 ระบบขายตั๋วเครื่องบิน Mintel ออกแบบให้:
@@ -806,6 +1111,7 @@ audit_logs (
 3. **ปลอดภัย** — Encryption, PCI-DSS, Hybrid Audit (PostgreSQL + Elasticsearch)
 4. **ยืดหยุ่นกับโปรโมชั่น** — รองรับเทศกาล หลายเส้นทาง หลายชั้นโดยสาร
 5. **รองรับการเดินทางซับซ้อน** — Multi-leg, ไป-กลับ, หลายผู้โดยสาร
-6. **ป้องกันการจองซ้อน** — Hold mechanism ผ่าน `flight_seats.held_until`
+6. **ป้องกันการจองซ้อน** — Hold mechanism ผ่าน `flight_seats.held_until` + Pessimistic Lock
 7. **เชื่อถือได้กับ Async Events** — Outbox Pattern + Notification retry mechanism
 8. **Traceable** — `correlation_id` ทุก event ตั้งแต่ booking → notification → audit log
+9. **รับมือสถานการณ์จริง** — Race condition, Double charge, Flight disruption, Promo abuse, Flash sale, Time zone, PDPA compliance

@@ -27,3 +27,6 @@ Thumbs.db
 dist/
 build/
 *.zip
+
+# Credentials
+credentials.md
